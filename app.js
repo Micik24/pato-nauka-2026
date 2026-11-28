@@ -89,10 +89,78 @@
   function saveJSON(key, val) {
     try {
       localStorage.setItem(key, JSON.stringify(val));
+      return true;
     } catch {
-      // ignore storage quota errors
+      return false;
     }
   }
+
+  // ---------- IndexedDB Mirror (resilient persistence on iPadOS Safari / PWA) ----------
+  const IDB_NAME = "patomorfologia_db_v1";
+  const IDB_STORE = "kv";
+
+  function openIdb() {
+    return new Promise((resolve) => {
+      if (typeof indexedDB === "undefined") return resolve(null);
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbPut(key, val) {
+    const db = await openIdb();
+    if (!db) return;
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(val, key);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function idbGet(key) {
+    const db = await openIdb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).get(key);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  function detectStorageWarning() {
+    const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+    const isInApp = /FBAN|FBAV|FB_IAB|Instagram|Messenger|WhatsApp|Line\/|MicroMessenger|Snapchat/i.test(ua);
+    if (isInApp) {
+      return "Otwierasz bazę w oknie innej aplikacji (np. Messengera) — po zamknięciu postęp się zresetuje. Kliknij ikonę kompasu / „Otwórz w Safari”, a potem „Dodaj do ekranu początkowego”.";
+    }
+    try {
+      const testKey = "__pato_storage_check__";
+      localStorage.setItem(testKey, "1");
+      const ok = localStorage.getItem(testKey) === "1";
+      localStorage.removeItem(testKey);
+      if (!ok) throw new Error("readback failed");
+    } catch {
+      return "Przeglądarka blokuje zapisywanie postępu (prawdopodobnie Tryb prywatny). Otwórz link w zwykłej karcie Safari i dodaj do ekranu początkowego.";
+    }
+    return null;
+  }
+
+  const STORAGE_WARNING = detectStorageWarning();
 
   // ---------- Load Dataset ----------
   const DATA = window.PATOMORFOLOGIA_DATA || {
@@ -147,7 +215,7 @@
   };
 
   // ---------- Persistent State ----------
-  let progress = loadJSON(STORAGE_KEY, { q: {}, sessions: [] });
+  let progress = loadJSON(STORAGE_KEY, { q: {}, sessions: [], activeQuiz: null, updatedAt: 0 });
   if (!progress.q) progress.q = {};
 
   let settings = loadJSON(SETTINGS_KEY, {
@@ -176,10 +244,65 @@
   };
 
   function persistProgress() {
+    progress.updatedAt = Date.now();
     saveJSON(STORAGE_KEY, progress);
+    idbPut(STORAGE_KEY, progress);
   }
   function persistSettings() {
     saveJSON(SETTINGS_KEY, settings);
+    idbPut(SETTINGS_KEY, settings);
+  }
+  function saveActiveQuizSnapshot() {
+    if (!ui.quiz || ui.quiz.finished || !ui.quiz.questions.length) {
+      progress.activeQuiz = null;
+    } else {
+      progress.activeQuiz = {
+        title: ui.quiz.title,
+        subtitle: ui.quiz.subtitle || "",
+        backView: ui.quiz.backView || "hub",
+        backOrganId: ui.quiz.backOrganId || null,
+        questionIds: ui.quiz.questions.map((q) => q.id),
+        index: ui.quiz.index,
+        selected: ui.quiz.selected || [],
+        answered: !!ui.quiz.answered,
+        wasCorrect: !!ui.quiz.wasCorrect,
+        srsChosen: ui.quiz.srsChosen ?? null,
+        results: ui.quiz.results || [],
+        savedAt: Date.now(),
+      };
+    }
+    persistProgress();
+  }
+  function resumeSavedQuiz() {
+    const snap = progress.activeQuiz;
+    if (!snap || !Array.isArray(snap.questionIds) || !snap.questionIds.length) return false;
+    const qs = snap.questionIds.map((id) => QUESTION_MAP[id]).filter(Boolean);
+    if (!qs.length) {
+      progress.activeQuiz = null;
+      persistProgress();
+      return false;
+    }
+    const safeIdx = Math.min(Math.max(0, snap.index || 0), qs.length - 1);
+    ui.view = "quiz";
+    ui.quiz = {
+      title: snap.title || "Wznowiony quiz",
+      subtitle: snap.subtitle || "",
+      backView: snap.backView || "hub",
+      backOrganId: snap.backOrganId || null,
+      questions: qs,
+      index: safeIdx,
+      selected: Array.isArray(snap.selected) ? snap.selected.slice() : [],
+      answered: !!snap.answered,
+      wasCorrect: !!snap.wasCorrect,
+      srsChosen: snap.srsChosen ?? null,
+      showHint: false,
+      unblurredImgs: new Set(),
+      results: Array.isArray(snap.results) ? snap.results.slice() : [],
+      finished: false,
+    };
+    render();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return true;
   }
   function applyTheme() {
     document.documentElement.setAttribute("data-theme", settings.theme || "light");
@@ -360,7 +483,18 @@
       alert("Brak pytań spełniających wybrane filtry.");
       return;
     }
-    const list = ui.shuffleQuiz ? shuffleArray(questions) : questions.slice();
+    let list;
+    if (ui.shuffleQuiz) {
+      list = shuffleArray(questions);
+    } else if (questions.length > 1) {
+      // Put unanswered & not-yet-mastered questions first so re-entering a topic continues seamlessly
+      const unseen = questions.filter((q) => !getQProg(q.id) || getQProg(q.id).attempts === 0);
+      const unmastered = questions.filter((q) => getQProg(q.id)?.attempts > 0 && !isMastered(q.id));
+      const mastered = questions.filter((q) => isMastered(q.id));
+      list = [...unseen, ...unmastered, ...mastered];
+    } else {
+      list = questions.slice();
+    }
     ui.view = "quiz";
     ui.quiz = {
       title,
@@ -378,6 +512,7 @@
       results: [],
       finished: false,
     };
+    saveActiveQuizSnapshot();
     render();
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -405,6 +540,13 @@
       const subtitle = st.slides
         ? `${pluralPytania(st.total)} · ${pluralPreparaty(st.slides)}`
         : pluralPytania(st.total);
+      const shownCount = st.mastered > 0 ? st.mastered : st.seen;
+      const barPct = st.total ? Math.round((shownCount / st.total) * 100) : 0;
+      const barLabel = st.mastered > 0
+        ? `${st.mastered}/${st.total}`
+        : st.seen > 0
+          ? `przerob. ${st.seen}/${st.total}`
+          : "";
       return `
         <article class="organ-card ${organ.group === "general" ? "is-general" : ""}" data-open-organ="${organ.id}">
           <div class="organ-card-top">
@@ -415,14 +557,31 @@
             </div>
           </div>
           <div class="organ-card-bar">
-            <div class="slim-track"><div class="slim-fill" style="width:${st.pct}%"></div></div>
-            ${st.mastered > 0 ? `<span class="organ-bar-txt tnum">${st.mastered}/${st.total}</span>` : ""}
+            <div class="slim-track"><div class="slim-fill" style="width:${barPct}%"></div></div>
+            ${barLabel ? `<span class="organ-bar-txt tnum">${barLabel}</span>` : ""}
           </div>
         </article>
       `;
     };
 
+    const snap = progress.activeQuiz;
+    const resumeHtml = (snap && Array.isArray(snap.questionIds) && snap.questionIds.length) ? `
+      <div class="resume-banner">
+        <div class="resume-banner-info">
+          <strong>Wznów niedokończony quiz: ${esc(snap.title || "Ostatni zestaw")}</strong>
+          <small class="tnum">Zapisane na pytaniu ${Math.min((snap.index || 0) + 1, snap.questionIds.length)} z ${snap.questionIds.length}</small>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-sm btn-primary" id="btn-resume-quiz">Wznów →</button>
+          <button class="btn btn-sm btn-ghost" id="btn-discard-resume" title="Usuń zapisaną sesję">✕</button>
+        </div>
+      </div>
+    ` : "";
+
     return `
+      ${STORAGE_WARNING ? `<div class="storage-alert"><strong>Uwaga — zapisywanie postępu:</strong> ${esc(STORAGE_WARNING)}</div>` : ""}
+      ${resumeHtml}
+
       <section class="hero-slim">
         <div class="hero-slim-main">
           <h1 class="hero-title">Wybierz narząd i ćwicz pytania</h1>
@@ -1002,7 +1161,7 @@
     return `
       <div class="quiz-shell">
         <div class="quiz-progress-header">
-          <button class="btn btn-sm btn-ghost" id="btn-exit-quiz">← Zakończ</button>
+          <button class="btn btn-sm btn-ghost" id="btn-exit-quiz">← Zapisz i wyjdź</button>
           <div class="progress-track"><div class="progress-fill" style="width:${pctBar}%"></div></div>
           <span class="mono" style="font-weight:600">${qz.index + 1} / ${qz.questions.length}</span>
         </div>
@@ -1210,6 +1369,7 @@
       organId: q.primary_organ,
       correct: wasCorrect,
     });
+    saveActiveQuizSnapshot();
     render();
   }
 
@@ -1224,10 +1384,13 @@
       qz.srsChosen = null;
       qz.showHint = false;
       qz.unblurredImgs = new Set();
+      saveActiveQuizSnapshot();
       render();
       window.scrollTo({ top: 0, behavior: "smooth" });
     } else {
       qz.finished = true;
+      progress.activeQuiz = null;
+      persistProgress();
       render();
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
@@ -1341,6 +1504,14 @@
     const main = document.getElementById("main-content");
 
     // Hub quick actions
+    main.querySelector("#btn-resume-quiz")?.addEventListener("click", () => {
+      resumeSavedQuiz();
+    });
+    main.querySelector("#btn-discard-resume")?.addEventListener("click", () => {
+      progress.activeQuiz = null;
+      persistProgress();
+      render();
+    });
     main.querySelector("#btn-due-review")?.addEventListener("click", () => {
       const dueQs = DATA.questions.filter((q) => isDue(q.id));
       startQuizSession({ title: "Powtórki na dziś", subtitle: "", questions: dueQs, backView: "hub" });
@@ -1530,6 +1701,7 @@
     main.querySelector("#btn-exit-quiz")?.addEventListener("click", () => {
       const backView = ui.quiz?.backView || "hub";
       const backOrganId = ui.quiz?.backOrganId;
+      if (ui.quiz && !ui.quiz.finished) saveActiveQuizSnapshot();
       ui.quiz = null;
       if (backView === "organ" && backOrganId) {
         ui.view = "organ";
@@ -1611,6 +1783,7 @@
     document.getElementById("toggle-spoiler-blur").checked = !!settings.blurSpoilers;
 
     document.getElementById("btn-home").addEventListener("click", () => {
+      if (ui.quiz && !ui.quiz.finished) saveActiveQuizSnapshot();
       ui.view = "hub";
       ui.quiz = null;
       render();
@@ -1618,6 +1791,7 @@
 
     document.querySelectorAll(".nav-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (ui.quiz && !ui.quiz.finished) saveActiveQuizSnapshot();
         ui.view = btn.dataset.view;
         ui.quiz = null;
         render();
@@ -1728,12 +1902,38 @@
 
     document.getElementById("btn-reset-progress").addEventListener("click", () => {
       if (confirm("Czy na pewno chcesz wyzerować cały swój postęp nauki?")) {
-        progress = { q: {}, sessions: [] };
+        progress = { q: {}, sessions: [], activeQuiz: null, updatedAt: Date.now() };
         persistProgress();
         closeModal("settings-modal");
         render();
       }
     });
+
+    // Request persistent browser storage & flush progress when iPad suspends/closes tab
+    if (navigator.storage && typeof navigator.storage.persist === "function") {
+      navigator.storage.persist().catch(() => {});
+    }
+    const flushState = () => {
+      if (ui.quiz && !ui.quiz.finished) saveActiveQuizSnapshot();
+      else persistProgress();
+    };
+    window.addEventListener("pagehide", flushState);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushState();
+    });
+
+    // Hydrate from IndexedDB backup if localStorage was evicted on iPadOS
+    idbGet(STORAGE_KEY).then((idbProg) => {
+      if (!idbProg || !idbProg.q) return;
+      const localCount = Object.keys(progress.q || {}).length;
+      const idbCount = Object.keys(idbProg.q || {}).length;
+      const idbNewer = (idbProg.updatedAt || 0) > (progress.updatedAt || 0);
+      if (idbCount > localCount || (idbCount === localCount && idbNewer && idbProg.activeQuiz && !progress.activeQuiz)) {
+        progress = idbProg;
+        saveJSON(STORAGE_KEY, progress);
+        render();
+      }
+    }).catch(() => {});
 
     // Global Keyboard Shortcuts
     document.addEventListener("keydown", (e) => {
@@ -1791,6 +1991,7 @@
       const cacheBtn = document.getElementById("btn-cache-offline");
 
       navigator.serviceWorker.register("./sw.js").then((reg) => {
+        reg.update().catch(() => {});
         // Trigger gentle background caching once active
         const triggerCache = () => {
           const sw = reg.active || navigator.serviceWorker.controller;
