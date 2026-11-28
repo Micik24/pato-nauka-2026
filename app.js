@@ -173,10 +173,17 @@
 
   const ORGAN_MAP = Object.fromEntries(DATA.organs.map((o) => [o.id, o]));
   const QUESTION_MAP = Object.fromEntries(DATA.questions.map((q) => [q.id, q]));
+  const ACTIVE_QUESTIONS = DATA.questions.filter((q) => !q.isolated);
+  const ISOLATED_QUESTIONS = DATA.questions.filter((q) => q.isolated);
+  const ISOLATION_REASON_LABELS = {
+    missing_image: "Brak wymaganego zdjęcia / preparatu",
+    incomplete_question: "Niepełna treść w pliku",
+    single_option_mcq: "Brakujące opcje wyboru",
+  };
 
-  // Precompute normalized search blobs for instant Ctrl+K filtering
+  // Precompute normalized search blobs for instant Ctrl+K filtering (active questions only)
   const SEARCH_INDEX = {
-    questions: DATA.questions.map((q) => ({
+    questions: ACTIVE_QUESTIONS.map((q) => ({
       item: q,
       blob: normPl([
         q.stem,
@@ -225,7 +232,7 @@
 
   // UI Navigation State
   let ui = {
-    view: "hub", // 'hub' | 'mindmap' | 'atlas' | 'analytics' | 'organ' | 'quiz'
+    view: "hub", // 'hub' | 'mindmap' | 'atlas' | 'analytics' | 'isolated' | 'organ' | 'quiz'
     organId: null,
     organTab: "quiz", // 'quiz' | 'browse' | 'slides' | 'practicals'
     filtersOpen: false,
@@ -239,6 +246,9 @@
     atlasTab: "slides",
     atlasOrganFilter: "__all__",
     atlasQuery: "",
+    isolatedFilter: "all",
+    isolatedOrganFilter: "__all__",
+    isolatedQuery: "",
     searchScope: "all",
     quiz: null,
   };
@@ -266,6 +276,7 @@
         selected: ui.quiz.selected || [],
         answered: !!ui.quiz.answered,
         wasCorrect: !!ui.quiz.wasCorrect,
+        openGraded: !!ui.quiz.openGraded,
         srsChosen: ui.quiz.srsChosen ?? null,
         results: ui.quiz.results || [],
         savedAt: Date.now(),
@@ -276,13 +287,16 @@
   function resumeSavedQuiz() {
     const snap = progress.activeQuiz;
     if (!snap || !Array.isArray(snap.questionIds) || !snap.questionIds.length) return false;
-    const qs = snap.questionIds.map((id) => QUESTION_MAP[id]).filter(Boolean);
+    const qs = snap.questionIds.map((id) => QUESTION_MAP[id]).filter((q) => q && !q.isolated);
     if (!qs.length) {
       progress.activeQuiz = null;
       persistProgress();
       return false;
     }
-    const safeIdx = Math.min(Math.max(0, snap.index || 0), qs.length - 1);
+    const targetId = snap.questionIds[snap.index || 0];
+    let safeIdx = targetId ? qs.findIndex((q) => q.id === targetId) : -1;
+    if (safeIdx === -1) safeIdx = Math.min(Math.max(0, snap.index || 0), qs.length - 1);
+    const sameCurrent = !!(targetId && qs[safeIdx] && qs[safeIdx].id === targetId);
     ui.view = "quiz";
     ui.quiz = {
       title: snap.title || "Wznowiony quiz",
@@ -291,10 +305,12 @@
       backOrganId: snap.backOrganId || null,
       questions: qs,
       index: safeIdx,
-      selected: Array.isArray(snap.selected) ? snap.selected.slice() : [],
-      answered: !!snap.answered,
-      wasCorrect: !!snap.wasCorrect,
-      srsChosen: snap.srsChosen ?? null,
+      selected: sameCurrent && Array.isArray(snap.selected) ? snap.selected.slice() : [],
+      answered: sameCurrent ? !!snap.answered : false,
+      wasCorrect: sameCurrent ? !!snap.wasCorrect : false,
+      openGraded: sameCurrent ? !!snap.openGraded : false,
+      prevIntervalForCard: 0,
+      srsChosen: sameCurrent ? (snap.srsChosen ?? null) : null,
       showHint: false,
       unblurredImgs: new Set(),
       results: Array.isArray(snap.results) ? snap.results.slice() : [],
@@ -325,6 +341,29 @@
     return !!(p && p.attempts > 0 && !p.lastCorrect);
   }
 
+  function isOpenRecallCard(q) {
+    return !q || !q.options || q.options.length <= 1;
+  }
+
+  function applySrsSchedule(next, prevInterval, qual, now) {
+    if (qual === 1) {
+      next.intervalDays = 0;
+      next.dueAt = now + 2 * 60 * 60 * 1000;
+      next.ease = Math.max(1.5, (next.ease || 2.3) - 0.2);
+    } else if (qual === 2) {
+      next.intervalDays = Math.max(1, Math.round((prevInterval || 1) * 1.2));
+      next.dueAt = now + next.intervalDays * DAY_MS;
+      next.ease = Math.max(1.6, (next.ease || 2.3) - 0.1);
+    } else if (qual === 3) {
+      next.intervalDays = prevInterval ? Math.round(prevInterval * (next.ease || 2.3)) : 3;
+      next.dueAt = now + next.intervalDays * DAY_MS;
+    } else {
+      next.intervalDays = prevInterval ? Math.round(prevInterval * (next.ease || 2.3) * 1.35) : 7;
+      next.dueAt = now + next.intervalDays * DAY_MS;
+      next.ease = Math.min(2.8, (next.ease || 2.3) + 0.1);
+    }
+  }
+
   function recordAnswer(qId, wasCorrect, explicitQuality = null) {
     const now = Date.now();
     const prev = progress.q[qId] || {
@@ -340,23 +379,7 @@
       next.lastCorrect = wasCorrect;
     }
     next.lastSeen = now;
-
-    if (q === 1) {
-      next.intervalDays = 0;
-      next.dueAt = now + 2 * 60 * 60 * 1000;
-      next.ease = Math.max(1.5, (next.ease || 2.3) - 0.2);
-    } else if (q === 2) {
-      next.intervalDays = Math.max(1, Math.round((prev.intervalDays || 1) * 1.2));
-      next.dueAt = now + next.intervalDays * DAY_MS;
-      next.ease = Math.max(1.6, (next.ease || 2.3) - 0.1);
-    } else if (q === 3) {
-      next.intervalDays = prev.intervalDays ? Math.round(prev.intervalDays * (next.ease || 2.3)) : 3;
-      next.dueAt = now + next.intervalDays * DAY_MS;
-    } else {
-      next.intervalDays = prev.intervalDays ? Math.round(prev.intervalDays * (next.ease || 2.3) * 1.35) : 7;
-      next.dueAt = now + next.intervalDays * DAY_MS;
-      next.ease = Math.min(2.8, (next.ease || 2.3) + 0.1);
-    }
+    applySrsSchedule(next, prev.intervalDays || 0, q, now);
 
     progress.q[qId] = next;
     persistProgress();
@@ -375,7 +398,7 @@
 
   // ---------- Query & Statistics Helpers ----------
   function getOrganQuestions(organId, includeSecondary = false) {
-    return DATA.questions.filter(
+    return ACTIVE_QUESTIONS.filter(
       (q) => q.primary_organ === organId || (includeSecondary && (q.secondary_organs || []).includes(organId))
     );
   }
@@ -429,7 +452,7 @@
     let mastered = 0, due = 0, mistakes = 0, bookmarked = 0;
     const studiedOrgans = new Set();
 
-    for (const q of DATA.questions) {
+    for (const q of ACTIVE_QUESTIONS) {
       const p = getQProg(q.id);
       if (p && p.attempts > 0) studiedOrgans.add(q.primary_organ);
       if (isMastered(q.id)) mastered++;
@@ -439,7 +462,7 @@
     }
 
     return {
-      total: DATA.questions.length,
+      total: ACTIVE_QUESTIONS.length,
       mastered,
       due,
       mistakes,
@@ -450,7 +473,6 @@
 
   function getEffectiveAnswerLabels(q) {
     if (q.verified_answer_labels && q.verified_answer_labels.length) return q.verified_answer_labels;
-    if (q.crowd_answer_labels && q.crowd_answer_labels.length) return q.crowd_answer_labels;
     return [];
   }
 
@@ -479,21 +501,22 @@
 
   // ---------- Quiz Engine ----------
   function startQuizSession({ title, subtitle, questions, backView, backOrganId }) {
-    if (!questions.length) {
+    const cleanQuestions = (questions || []).filter((q) => q && !q.isolated);
+    if (!cleanQuestions.length) {
       alert("Brak pytań spełniających wybrane filtry.");
       return;
     }
     let list;
     if (ui.shuffleQuiz) {
-      list = shuffleArray(questions);
-    } else if (questions.length > 1) {
+      list = shuffleArray(cleanQuestions);
+    } else if (cleanQuestions.length > 1) {
       // Put unanswered & not-yet-mastered questions first so re-entering a topic continues seamlessly
-      const unseen = questions.filter((q) => !getQProg(q.id) || getQProg(q.id).attempts === 0);
-      const unmastered = questions.filter((q) => getQProg(q.id)?.attempts > 0 && !isMastered(q.id));
-      const mastered = questions.filter((q) => isMastered(q.id));
+      const unseen = cleanQuestions.filter((q) => !getQProg(q.id) || getQProg(q.id).attempts === 0);
+      const unmastered = cleanQuestions.filter((q) => getQProg(q.id)?.attempts > 0 && !isMastered(q.id));
+      const mastered = cleanQuestions.filter((q) => isMastered(q.id));
       list = [...unseen, ...unmastered, ...mastered];
     } else {
-      list = questions.slice();
+      list = cleanQuestions.slice();
     }
     ui.view = "quiz";
     ui.quiz = {
@@ -506,6 +529,8 @@
       selected: [],
       answered: false,
       wasCorrect: false,
+      openGraded: false,
+      prevIntervalForCard: 0,
       srsChosen: null,
       showHint: false,
       unblurredImgs: new Set(),
@@ -523,6 +548,7 @@
       const target = btn.dataset.view;
       const isActive =
         (target === "hub" && (ui.view === "hub" || ui.view === "organ")) ||
+        (target === "analytics" && (ui.view === "analytics" || ui.view === "isolated")) ||
         ui.view === target;
       btn.classList.toggle("active", isActive);
     });
@@ -565,11 +591,14 @@
     };
 
     const snap = progress.activeQuiz;
-    const resumeHtml = (snap && Array.isArray(snap.questionIds) && snap.questionIds.length) ? `
+    const snapActiveIds = (snap && Array.isArray(snap.questionIds))
+      ? snap.questionIds.filter((id) => QUESTION_MAP[id] && !QUESTION_MAP[id].isolated)
+      : [];
+    const resumeHtml = snapActiveIds.length ? `
       <div class="resume-banner">
         <div class="resume-banner-info">
           <strong>Wznów niedokończony quiz: ${esc(snap.title || "Ostatni zestaw")}</strong>
-          <small class="tnum">Zapisane na pytaniu ${Math.min((snap.index || 0) + 1, snap.questionIds.length)} z ${snap.questionIds.length}</small>
+          <small class="tnum">Zapisane na pytaniu ${Math.min((snap.index || 0) + 1, snapActiveIds.length)} z ${snapActiveIds.length}</small>
         </div>
         <div class="btn-row">
           <button class="btn btn-sm btn-primary" id="btn-resume-quiz">Wznów →</button>
@@ -759,7 +788,9 @@
 
     const toReview = allSubs.filter((s) => s.acc < 75).sort((a, b) => a.acc - b.acc).slice(0, 12);
     const mastered = allSubs.filter((s) => s.acc >= 75).sort((a, b) => b.acc - a.acc).slice(0, 12);
-    const correctedQs = DATA.questions.filter((q) => q.verification_status === "crowd_likely_wrong");
+    const isoMissingImg = ISOLATED_QUESTIONS.filter((q) => q.isolation_reason === "missing_image").length;
+    const isoIncomplete = ISOLATED_QUESTIONS.filter((q) => q.isolation_reason === "incomplete_question").length;
+    const isoSingleOpt = ISOLATED_QUESTIONS.filter((q) => q.isolation_reason === "single_option_mcq").length;
 
     const renderRow = (s) => `
       <div class="glow-row">
@@ -790,25 +821,126 @@
         </div>
       </div>
 
-      <div class="panel-card" style="margin-top:18px">
-        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px">
-          <h3 style="margin:0">Poprawki względem oryginalnego PDF-a (${correctedQs.length})</h3>
-          <button class="btn btn-sm btn-soft" id="btn-drill-wrong-keys" ${correctedQs.length ? "" : "disabled"}>Przećwicz te pytania</button>
+      ${ISOLATED_QUESTIONS.length ? `
+        <div class="panel-card" style="margin-top:18px">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px">
+            <h3 style="margin:0">Odizolowane pytania (${ISOLATED_QUESTIONS.length})</h3>
+            <button class="btn btn-sm btn-secondary" id="btn-open-isolated">Przejrzyj osobno →</button>
+          </div>
+          <p class="muted-sm" style="margin-bottom:0">
+            Pytania z oryginalnego PDF-a, na które nie da się odpowiedzieć (brak wymaganego zdjęcia lub preparatu: ${isoMissingImg}, urwana treść: ${isoIncomplete}, brakujące opcje wyboru: ${isoSingleOpt}).
+            Są wyłączone z quizów i nie psują postępów, ale możesz je tu przejrzeć jako notatki.
+          </p>
         </div>
-        <p class="muted-sm">W tych ${correctedQs.length} pytaniach odpowiedź zaznaczona na zielono w oryginalnym PDF-ie była niezgodna z podręcznikiem (Robbins) — poprawiliśmy klucz i dodaliśmy krótkie wyjaśnienie.</p>
-        <div class="cards-stack">
-          ${correctedQs.slice(0, 8).map((q) => `
-            <div class="glow-row">
-              <div class="glow-row-info">
-                <strong>${esc(q.stem.slice(0, 130))}${q.stem.length > 130 ? "…" : ""}</strong>
-                <small>${esc(ORGAN_MAP[q.primary_organ]?.short || "")} · ${esc(q.subtopic)}</small>
-              </div>
-              <button class="btn btn-sm btn-secondary" data-jump-question="${q.id}">Otwórz</button>
-            </div>
-          `).join("")}
-          ${correctedQs.length > 8 ? `<p class="muted-sm" style="margin:4px 0 0">Pełną listę przejrzysz przyciskiem „Przećwicz te pytania” albo w wyszukiwarce (Ctrl+K → Poprawione z PDF).</p>` : ""}
-        </div>
+      ` : ""}
+    `;
+  }
+
+  // 3B. QUARANTINED / ISOLATED QUESTIONS VIEW (Read-Only Study Notes)
+  function renderIsolatedView() {
+    const qNorm = normPl(ui.isolatedQuery);
+    const isoMissingImg = ISOLATED_QUESTIONS.filter((q) => q.isolation_reason === "missing_image").length;
+    const isoIncomplete = ISOLATED_QUESTIONS.filter((q) => q.isolation_reason === "incomplete_question").length;
+    const isoSingleOpt = ISOLATED_QUESTIONS.filter((q) => q.isolation_reason === "single_option_mcq").length;
+
+    const organFilterOpts = [
+      { id: "__all__", label: "Wszystkie narządy" },
+      ...DATA.organs.map((o) => ({ id: o.id, label: o.short || o.name })),
+    ];
+
+    const list = ISOLATED_QUESTIONS.filter((q) => {
+      if (ui.isolatedFilter !== "all" && q.isolation_reason !== ui.isolatedFilter) return false;
+      if (ui.isolatedOrganFilter !== "__all__" && q.primary_organ !== ui.isolatedOrganFilter) return false;
+      if (!qNorm) return true;
+      return normPl([
+        q.stem,
+        q.subtopic,
+        ORGAN_MAP[q.primary_organ]?.name || "",
+        (q.options || []).map((o) => o.text).join(" "),
+        q.verified_explanation || "",
+        q.student_notes || "",
+      ].join(" ")).includes(qNorm);
+    });
+
+    return `
+      <div class="breadcrumb">
+        <button id="btn-back-analytics">← Postępy</button>
+        <span>/</span>
+        <strong>Odizolowane pytania</strong>
       </div>
+
+      <section class="organ-header-card" style="padding:18px 22px">
+        <h1 style="font-family:var(--font-serif);font-size:22px;margin:0 0 6px">Odizolowane pytania (${ISOLATED_QUESTIONS.length})</h1>
+        <p class="muted-sm" style="margin:0 0 14px">
+          Te pytania pochodziły z oryginalnego pliku bez wymaganego zdjęcia preparatu albo z urwaną treścią/opcjami, dlatego zostały całkowicie wyłączone z quizów i nie wpływają na statystyki. Możesz je przejrzeć poniżej wraz z krótkimi wyjaśnieniami z podręcznika.
+        </p>
+
+        <div class="filter-group" style="margin-bottom:12px">
+          ${[
+            ["all", `Wszystkie (${ISOLATED_QUESTIONS.length})`],
+            ["missing_image", `Brak zdjęcia (${isoMissingImg})`],
+            ["incomplete_question", `Niepełna treść (${isoIncomplete})`],
+            ["single_option_mcq", `Urwany test (${isoSingleOpt})`],
+          ].map(([val, lbl]) => `<button class="chip ${ui.isolatedFilter === val ? "active" : ""}" data-isolated-filter="${val}">${lbl}</button>`).join("")}
+        </div>
+
+        <div class="list-toolbar" style="margin-bottom:0">
+          <input type="text" class="inline-search" id="input-isolated-search" placeholder="Szukaj w odizolowanych pytaniach…" value="${esc(ui.isolatedQuery)}" />
+          <select id="select-isolated-organ" class="inline-search" style="min-width:185px;max-width:230px;flex:0">
+            ${organFilterOpts.map((o) => `<option value="${o.id}" ${ui.isolatedOrganFilter === o.id ? "selected" : ""}>${esc(o.label)}</option>`).join("")}
+          </select>
+        </div>
+      </section>
+
+      ${list.length === 0 ? `<div class="empty-state">Brak odizolowanych pytań pasujących do wybranych filtrów.</div>` : `
+        <div class="cards-stack">
+          ${list.map((q, idx) => {
+            const organ = ORGAN_MAP[q.primary_organ];
+            const reasonLbl = ISOLATION_REASON_LABELS[q.isolation_reason] || "Odizolowane";
+            const sourcesText = (q.sources && q.sources.length)
+              ? q.sources.map((s) => `${s.exam} (str. ${s.page})`).join(" · ")
+              : `${q.source_exam || "PDF"} (str. ${q.source_page || "?"})`;
+            return `
+              <article class="browse-card">
+                <div class="browse-card-head">
+                  <span class="quiz-crumb">
+                    <span class="mono">#${idx + 1}</span> ·
+                    <strong>${esc(organ?.short || organ?.name || "")}</strong> ·
+                    <span>${esc(q.subtopic)}</span>
+                  </span>
+                  <span class="isolated-reason-badge">${esc(reasonLbl)}</span>
+                </div>
+                <p class="browse-stem">${esc(q.stem)}</p>
+                ${(q.images && q.images.length) ? `
+                  <div class="img-gallery">
+                    ${q.images.map((im) => `
+                      <figure class="img-figure">
+                        <img src="assets/images/${esc(im.file)}" alt="${esc(im.caption || "Preparat")}" loading="lazy" data-lightbox-src="assets/images/${esc(im.file)}" data-lightbox-cap="${esc(im.caption || "")}" />
+                        ${im.caption ? `<figcaption class="img-caption">${esc(im.caption)}</figcaption>` : ""}
+                      </figure>
+                    `).join("")}
+                  </div>
+                ` : ""}
+                ${(q.options && q.options.length) ? `
+                  <ul class="browse-opts">
+                    ${q.options.map((o) => {
+                      const isVer = getEffectiveAnswerLabels(q).includes(o.label);
+                      return `<li class="${isVer ? "revealed-correct" : ""}"><strong>${esc(o.label.toUpperCase())}.</strong> ${esc(o.text)}</li>`;
+                    }).join("")}
+                  </ul>
+                ` : ""}
+                ${q.verified_explanation ? `
+                  <div class="explanation-box" style="margin-top:10px">${esc(q.verified_explanation)}</div>
+                ` : ""}
+                <div class="pdf-notes-body" style="margin-top:8px;font-size:12.5px">
+                  <strong>Źródło:</strong> ${esc(sourcesText)}
+                  ${q.student_notes ? ` · <strong>Notatka:</strong> ${esc(q.student_notes)}` : ""}
+                </div>
+              </article>
+            `;
+          }).join("")}
+        </div>
+      `}
     `;
   }
 
@@ -971,11 +1103,11 @@
   function renderBrowseCard(q, num) {
     const rev = ui.browseRevealAll;
     const ans = getEffectiveAnswerLabels(q);
-    const crowd = q.crowd_answer_labels || [];
+    const isOpenCard = isOpenRecallCard(q);
     return `
       <article class="browse-card">
         <div class="browse-card-head">
-          <span class="quiz-crumb"><span class="mono">#${num}</span> · <strong>${esc(q.subtopic)}</strong>${q.frequency >= 2 ? ` · częste na egzaminach` : ""}</span>
+          <span class="quiz-crumb"><span class="mono">#${num}</span> · <strong>${esc(q.subtopic)}</strong>${q.frequency >= 2 ? ` · częste na egzaminach` : ""}${isOpenCard ? ` · pytanie otwarte` : ""}</span>
           <button class="btn btn-sm btn-soft" data-jump-question="${q.id}">Ćwicz</button>
         </div>
         <p class="browse-stem">${esc(q.stem)}</p>
@@ -989,24 +1121,20 @@
             `).join("")}
           </div>
         ` : ""}
-        ${(q.options && q.options.length) ? `
+        ${!isOpenCard ? `
           <ul class="browse-opts">
             ${q.options.map((o) => {
               const isVer = rev && ans.includes(o.label);
-              const isCrowdWrong = rev && q.verification_status === "crowd_likely_wrong" && crowd.includes(o.label) && !ans.includes(o.label);
               return `
-                <li class="${isVer ? "revealed-correct" : isCrowdWrong ? "revealed-crowd-wrong" : ""}">
+                <li class="${isVer ? "revealed-correct" : ""}">
                   <strong>${esc(o.label.toUpperCase())}.</strong> ${esc(o.text)}
                 </li>
               `;
             }).join("")}
           </ul>
-        ` : ""}
-        ${rev && q.verification_status === "crowd_likely_wrong" ? `
-          <div class="dispute-callout" style="margin-top:10px">
-            <strong>Uwaga:</strong> w oryginalnym PDF-ie zaznaczono inną odpowiedź (${esc(crowd.map((l) => l.toUpperCase()).join(", "))}), ale wg podręcznika poprawna jest <strong>${esc(ans.map((l) => l.toUpperCase()).join(", "))}</strong>.
-          </div>
-        ` : ""}
+        ` : (rev && q.options && q.options.length === 1 ? `
+          <div class="open-answer-box" style="margin-top:8px"><strong>Odpowiedź:</strong> ${esc(q.options[0].text)}</div>
+        ` : (!rev ? `<p class="muted-sm" style="margin:6px 0 0">Pytanie otwarte — kliknij „Pokaż odpowiedzi” lub „Ćwicz”.</p>` : ""))}
         ${rev && q.verified_explanation ? `
           <div class="explanation-box" style="margin-top:10px">${esc(q.verified_explanation)}</div>
         ` : ""}
@@ -1147,11 +1275,10 @@
 
     const q = qz.questions[qz.index];
     const organ = ORGAN_MAP[q.primary_organ];
-    const isMulti = q.question_type === "multi_choice" || (getEffectiveAnswerLabels(q).length > 1);
-    const hasOptions = q.options && q.options.length > 0;
-    const isBookmarked = !!getQProg(q.id)?.bookmarked;
+    const isOpenCard = isOpenRecallCard(q);
     const effAns = getEffectiveAnswerLabels(q);
-    const crowdAns = q.crowd_answer_labels || [];
+    const isMulti = !isOpenCard && (q.question_type === "multi_choice" || effAns.length > 1);
+    const isBookmarked = !!getQProg(q.id)?.bookmarked;
     const pctBar = Math.round(((qz.index + (qz.answered ? 1 : 0)) / qz.questions.length) * 100);
 
     const sourcesText = (q.sources && q.sources.length)
@@ -1174,6 +1301,7 @@
               <span>${esc(q.subtopic)}</span>
               ${q.frequency >= 2 ? `<span class="badge badge-hot">Częste</span>` : ""}
               ${isMulti ? `<span class="badge badge-indigo">Wielokrotny wybór</span>` : ""}
+              ${isOpenCard ? `<span class="badge badge-indigo">Pytanie otwarte</span>` : ""}
             </div>
             <div style="display:flex;gap:6px;align-items:center">
               ${q.memory_aid && !qz.answered ? `<button class="btn btn-sm btn-ghost" id="btn-toggle-hint" title="Podpowiedź (H)">Podpowiedź</button>` : ""}
@@ -1214,29 +1342,22 @@
             </div>
           ` : ""}
 
-          ${hasOptions ? `
+          ${!isOpenCard ? `
             <div class="options-list">
               ${q.options.map((opt) => {
                 const isSel = qz.selected.includes(opt.label);
                 let cls = "";
-                let subNote = "";
                 if (!qz.answered && isSel) cls = "selected";
                 if (qz.answered) {
                   const isRight = effAns.includes(opt.label);
-                  const isCrowdWrong = q.verification_status === "crowd_likely_wrong" && crowdAns.includes(opt.label) && !isRight;
                   if (isRight) cls = "is-correct";
                   else if (isSel && !isRight) cls = "is-wrong";
-                  else if (isCrowdWrong) {
-                    cls = "is-crowd-wrong";
-                    subNote = "Zaznaczone w oryginalnym PDF-ie (prawdopodobny błąd klucza)";
-                  }
                 }
                 return `
                   <button class="option-btn ${cls}" data-opt-label="${esc(opt.label)}" ${qz.answered ? "disabled" : ""}>
                     <span class="option-key">${esc(opt.label)}</span>
                     <div class="option-body">
                       <div>${esc(opt.text)}</div>
-                      ${subNote ? `<div class="option-sub-note">${subNote}</div>` : ""}
                     </div>
                   </button>
                 `;
@@ -1249,7 +1370,8 @@
             ` : ""}
           ` : `
             ${!qz.answered ? `
-              <div style="margin-top:12px">
+              <div class="open-card-prompt">
+                <span class="muted-sm" style="margin:0">Przypomnij sobie odpowiedź w głowie, a potem odsłoń klucz.</span>
                 <button class="btn btn-primary" id="btn-reveal-open">Pokaż odpowiedź</button>
               </div>
             ` : ""}
@@ -1258,7 +1380,7 @@
           ${qz.answered ? renderFeedbackPanel(q, qz, sourcesText) : ""}
 
           <div class="quiz-footer-nav">
-            ${!qz.answered && hasOptions && !isMulti ? `<button class="btn btn-sm btn-ghost" id="btn-reveal-open">Nie wiem — pokaż odpowiedź</button>` : ""}
+            ${!qz.answered && !isOpenCard && !isMulti ? `<button class="btn btn-sm btn-ghost" id="btn-reveal-open">Nie wiem — pokaż odpowiedź</button>` : ""}
             ${qz.answered ? `
               <button class="btn btn-primary" id="btn-next-q">
                 ${qz.index + 1 < qz.questions.length ? "Następne pytanie →" : "Podsumowanie →"}
@@ -1272,33 +1394,51 @@
 
   function renderFeedbackPanel(q, qz, sourcesText) {
     const effAns = getEffectiveAnswerLabels(q);
-    const crowdAns = q.crowd_answer_labels || [];
-    const hasOptions = q.options && q.options.length > 0;
+    const isOpenCard = isOpenRecallCard(q);
+    const singleOpenAnswer = (isOpenCard && q.options && q.options.length === 1) ? q.options[0].text : null;
 
-    let verdictCls = "info";
-    let verdictTxt = "Sprawdź wyjaśnienie poniżej:";
-    if (hasOptions && effAns.length) {
-      verdictCls = qz.wasCorrect ? "correct" : "wrong";
-      verdictTxt = qz.wasCorrect
+    let verdictHtml = "";
+    if (!isOpenCard && effAns.length) {
+      const verdictCls = qz.wasCorrect ? "correct" : "wrong";
+      const verdictTxt = qz.wasCorrect
         ? "✓ Dobrze!"
         : `✕ Poprawna odpowiedź: ${effAns.map((l) => l.toUpperCase()).join(", ")}`;
+      verdictHtml = `<div class="verdict-line ${verdictCls}">${esc(verdictTxt)}</div>`;
+    } else if (isOpenCard && qz.openGraded) {
+      const verdictCls = qz.wasCorrect ? "correct" : "wrong";
+      const verdictTxt = qz.wasCorrect
+        ? "✓ Oznaczono jako opanowane"
+        : "Do powtórki — wróci w dzisiejszych powtórkach";
+      verdictHtml = `<div class="verdict-line ${verdictCls}">${esc(verdictTxt)}</div>`;
+    } else if (isOpenCard && !singleOpenAnswer) {
+      verdictHtml = `<div class="verdict-line info">Porównaj swoją odpowiedź z wyjaśnieniem:</div>`;
     }
 
     const optNotes = (q.options || [])
       .filter((o) => o.option_note)
       .map((o) => `${o.label.toUpperCase()}: ${o.option_note}`);
 
+    const srsChoices = isOpenCard
+      ? [
+          [1, "Nie pamiętam"],
+          [2, "Trudne"],
+          [3, "Umiem ✓"],
+          [4, "Łatwe"],
+        ]
+      : [
+          [1, "Powtórz dziś"],
+          [2, "Trudne"],
+          [3, "OK"],
+          [4, "Łatwe"],
+        ];
+
     return `
       <div class="feedback-panel">
-        <div class="verdict-line ${verdictCls}">${esc(verdictTxt)}</div>
-
-        ${q.verification_status === "crowd_likely_wrong" ? `
-          <div class="dispute-callout">
-            <strong>Uwaga do oryginalnego PDF-a:</strong>
-            w źródłowym pliku na zielono zaznaczono odpowiedź <strong>${esc(crowdAns.map((l) => l.toUpperCase()).join(", ") || "inną")}</strong>,
-            jednak zgodnie z podręcznikiem (Robbins) poprawna jest <strong>${esc(effAns.map((l) => l.toUpperCase()).join(", "))}</strong>.
-          </div>
+        ${singleOpenAnswer ? `
+          <div class="open-answer-box"><strong>Odpowiedź:</strong> ${esc(singleOpenAnswer)}</div>
         ` : ""}
+
+        ${verdictHtml}
 
         ${q.verified_explanation ? `
           <div class="explanation-box">${esc(q.verified_explanation)}</div>
@@ -1331,15 +1471,10 @@
           </div>
         </details>
 
-        <div class="srs-bar">
-          <span style="font-size:12.5px;color:var(--ink-muted)">Jak dobrze pamiętasz?</span>
+        <div class="srs-bar ${isOpenCard && !qz.openGraded ? "srs-bar-highlight" : ""}">
+          <span style="font-size:12.5px;color:var(--ink-muted)">${isOpenCard ? "Czy pamiętałaś odpowiedź?" : "Jak dobrze pamiętasz?"}</span>
           <div class="srs-buttons">
-            ${[
-              [1, "Powtórz dziś"],
-              [2, "Trudne"],
-              [3, "OK"],
-              [4, "Łatwe"],
-            ].map(([qual, label]) => `
+            ${srsChoices.map(([qual, label]) => `
               <button class="srs-btn ${qz.srsChosen === qual ? "active" : ""}" data-srs-qual="${qual}">${label}</button>
             `).join("")}
           </div>
@@ -1349,6 +1484,55 @@
   }
 
   // ---------- Quiz Interaction Handlers ----------
+  function revealOpenCard() {
+    const qz = ui.quiz;
+    if (!qz || qz.answered) return;
+    qz.answered = true;
+    qz.openGraded = false;
+    qz.wasCorrect = false;
+    qz.srsChosen = null;
+    saveActiveQuizSnapshot();
+    render();
+  }
+
+  function gradeOpenCard(qual, shouldRender = true) {
+    const qz = ui.quiz;
+    if (!qz || !qz.answered) return;
+    const q = qz.questions[qz.index];
+    const wasCorrect = qual >= 2;
+    const now = Date.now();
+    const prev = progress.q[q.id] || {
+      attempts: 0, correct: 0, lastCorrect: false, lastSeen: 0,
+      intervalDays: 0, dueAt: 0, ease: 2.3, bookmarked: false,
+    };
+    const next = { ...prev };
+    if (!qz.openGraded) {
+      qz.prevIntervalForCard = prev.intervalDays || 0;
+      next.attempts += 1;
+      if (wasCorrect) next.correct += 1;
+      next.lastCorrect = wasCorrect;
+      qz.results.push({
+        qId: q.id,
+        subtopic: q.subtopic || "Ogólne",
+        organId: q.primary_organ,
+        correct: wasCorrect,
+      });
+    } else if (qz.wasCorrect !== wasCorrect) {
+      next.correct = Math.max(0, next.correct + (wasCorrect ? 1 : -1));
+      next.lastCorrect = wasCorrect;
+      const lastRes = qz.results[qz.results.length - 1];
+      if (lastRes && lastRes.qId === q.id) lastRes.correct = wasCorrect;
+    }
+    next.lastSeen = now;
+    applySrsSchedule(next, qz.prevIntervalForCard || 0, qual, now);
+    progress.q[q.id] = next;
+    qz.openGraded = true;
+    qz.wasCorrect = wasCorrect;
+    qz.srsChosen = qual;
+    saveActiveQuizSnapshot();
+    if (shouldRender) render();
+  }
+
   function submitQuizAnswer(labels) {
     const qz = ui.quiz;
     if (!qz || qz.answered) return;
@@ -1376,11 +1560,17 @@
   function advanceQuiz() {
     const qz = ui.quiz;
     if (!qz) return;
+    const curQ = qz.questions[qz.index];
+    if (curQ && isOpenRecallCard(curQ) && qz.answered && !qz.openGraded) {
+      gradeOpenCard(3, false);
+    }
     if (qz.index + 1 < qz.questions.length) {
       qz.index += 1;
       qz.selected = [];
       qz.answered = false;
       qz.wasCorrect = false;
+      qz.openGraded = false;
+      qz.prevIntervalForCard = 0;
       qz.srsChosen = null;
       qz.showHint = false;
       qz.unblurredImgs = new Set();
@@ -1408,9 +1598,8 @@
     const hits = [];
     const matchBlob = (blob) => terms.every((t) => blob.includes(t));
 
-    if (scope === "all" || scope === "questions" || scope === "corrected") {
+    if (scope === "all" || scope === "questions") {
       for (const entry of SEARCH_INDEX.questions) {
-        if (scope === "corrected" && entry.item.verification_status !== "crowd_likely_wrong") continue;
         if (!terms.length || matchBlob(entry.blob)) {
           hits.push({ kind: "question", item: entry.item });
           if (hits.length >= 45) break;
@@ -1447,7 +1636,6 @@
             <div class="search-hit-title">${esc(it.stem.slice(0, 145))}${it.stem.length > 145 ? "…" : ""}</div>
             <div class="search-hit-meta">
               <span>${esc(ORGAN_MAP[it.primary_organ]?.short || "")} · ${esc(it.subtopic)}</span>
-              ${it.verification_status === "crowd_likely_wrong" ? `<span style="color:var(--warning)">Poprawione z PDF</span>` : ""}
             </div>
           </button>
         `;
@@ -1495,6 +1683,7 @@
     else if (ui.view === "mindmap") main.innerHTML = renderMindMap();
     else if (ui.view === "atlas") main.innerHTML = renderAtlas();
     else if (ui.view === "analytics") main.innerHTML = renderAnalytics();
+    else if (ui.view === "isolated") main.innerHTML = renderIsolatedView();
     else if (ui.view === "organ") main.innerHTML = renderOrganWorkspace();
     else if (ui.view === "quiz") main.innerHTML = renderQuiz();
     bindDynamicEvents();
@@ -1513,23 +1702,23 @@
       render();
     });
     main.querySelector("#btn-due-review")?.addEventListener("click", () => {
-      const dueQs = DATA.questions.filter((q) => isDue(q.id));
+      const dueQs = ACTIVE_QUESTIONS.filter((q) => isDue(q.id));
       startQuizSession({ title: "Powtórki na dziś", subtitle: "", questions: dueQs, backView: "hub" });
     });
     main.querySelector("#btn-mistakes-review")?.addEventListener("click", () => {
-      const errQs = DATA.questions.filter((q) => isMistake(q.id));
+      const errQs = ACTIVE_QUESTIONS.filter((q) => isMistake(q.id));
       startQuizSession({ title: "Błędne odpowiedzi", subtitle: "", questions: errQs, backView: "hub" });
     });
     main.querySelector("#btn-bookmarked-quiz")?.addEventListener("click", () => {
-      const bmQs = DATA.questions.filter((q) => getQProg(q.id)?.bookmarked);
+      const bmQs = ACTIVE_QUESTIONS.filter((q) => getQProg(q.id)?.bookmarked);
       startQuizSession({ title: "Zakładki", subtitle: "", questions: bmQs, backView: "hub" });
     });
     main.querySelector("#btn-mixed-quiz")?.addEventListener("click", () => {
       const g = getGlobalStats();
       let pool = g.studiedOrgans.length
-        ? DATA.questions.filter((q) => g.studiedOrgans.includes(q.primary_organ))
-        : DATA.questions.filter((q) => q.frequency >= 2 || q.repeated_hint);
-      if (pool.length < 15) pool = DATA.questions;
+        ? ACTIVE_QUESTIONS.filter((q) => g.studiedOrgans.includes(q.primary_organ))
+        : ACTIVE_QUESTIONS.filter((q) => q.frequency >= 2 || q.repeated_hint);
+      if (pool.length < 15) pool = ACTIVE_QUESTIONS;
       const sample = shuffleArray(pool).slice(0, 20);
       startQuizSession({
         title: g.studiedOrgans.length ? "Quiz mieszany" : "Losowy quiz (20)",
@@ -1569,15 +1758,35 @@
       });
     });
 
-    // Analytics drill corrected keys
-    main.querySelector("#btn-drill-wrong-keys")?.addEventListener("click", () => {
-      const qs = DATA.questions.filter((q) => q.verification_status === "crowd_likely_wrong");
-      startQuizSession({
-        title: "Poprawki względem PDF-a",
-        subtitle: "",
-        questions: qs,
-        backView: "analytics",
+    // Open isolated questions quarantine view
+    main.querySelector("#btn-open-isolated")?.addEventListener("click", () => {
+      ui.view = "isolated";
+      ui.isolatedFilter = "all";
+      ui.isolatedOrganFilter = "__all__";
+      ui.isolatedQuery = "";
+      render();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+    main.querySelector("#btn-back-analytics")?.addEventListener("click", () => {
+      ui.view = "analytics";
+      render();
+    });
+    main.querySelectorAll("[data-isolated-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ui.isolatedFilter = btn.dataset.isolatedFilter;
+        render();
       });
+    });
+    main.querySelector("#select-isolated-organ")?.addEventListener("change", (e) => {
+      ui.isolatedOrganFilter = e.target.value;
+      render();
+    });
+    main.querySelector("#input-isolated-search")?.addEventListener("input", (e) => {
+      ui.isolatedQuery = e.target.value;
+      const pos = e.target.selectionStart;
+      render();
+      const inp = document.getElementById("input-isolated-search");
+      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
     });
 
     // Jump to single question
@@ -1712,7 +1921,7 @@
       render();
     });
     main.querySelector("#btn-retry-session-wrong")?.addEventListener("click", () => {
-      const wrongQs = ui.quiz.results.filter((r) => !r.correct).map((r) => QUESTION_MAP[r.qId]).filter(Boolean);
+      const wrongQs = ui.quiz.results.filter((r) => !r.correct).map((r) => QUESTION_MAP[r.qId]).filter((q) => q && !q.isolated);
       startQuizSession({
         title: `Powtórka błędów: ${ui.quiz.title}`,
         subtitle: "",
@@ -1756,15 +1965,22 @@
       submitQuizAnswer(ui.quiz.selected);
     });
     main.querySelector("#btn-reveal-open")?.addEventListener("click", () => {
-      submitQuizAnswer([]);
+      const q = ui.quiz?.questions[ui.quiz.index];
+      if (q && isOpenRecallCard(q)) revealOpenCard();
+      else submitQuizAnswer([]);
     });
     main.querySelectorAll("[data-srs-qual]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const qual = Number(btn.dataset.srsQual);
         const q = ui.quiz.questions[ui.quiz.index];
-        ui.quiz.srsChosen = qual;
-        recordAnswer(q.id, qual >= 2, qual);
-        render();
+        if (isOpenRecallCard(q)) {
+          gradeOpenCard(qual, true);
+        } else {
+          ui.quiz.srsChosen = qual;
+          recordAnswer(q.id, qual >= 2, qual);
+          saveActiveQuizSnapshot();
+          render();
+        }
       });
     });
     main.querySelector("#btn-next-q")?.addEventListener("click", advanceQuiz);
@@ -1966,8 +2182,9 @@
       } else if (key === "enter") {
         e.preventDefault();
         if (qz.answered) advanceQuiz();
+        else if (isOpenRecallCard(q)) revealOpenCard();
         else if (qz.selected.length) submitQuizAnswer(qz.selected);
-      } else if (!qz.answered && q.options && q.options.length) {
+      } else if (!qz.answered && !isOpenRecallCard(q)) {
         let idx = -1;
         if (key >= "1" && key <= "9") idx = Number(key) - 1;
         else if (key >= "a" && key <= "g") idx = key.charCodeAt(0) - 97;
@@ -1989,6 +2206,14 @@
     if ("serviceWorker" in navigator && (location.protocol === "https:" || location.protocol === "http:")) {
       const statusEl = document.getElementById("offline-status-text");
       const cacheBtn = document.getElementById("btn-cache-offline");
+      let swReloading = false;
+      const hadController = !!navigator.serviceWorker.controller;
+
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (!hadController || swReloading || ui.quiz) return;
+        swReloading = true;
+        location.reload();
+      });
 
       navigator.serviceWorker.register("./sw.js").then((reg) => {
         reg.update().catch(() => {});
